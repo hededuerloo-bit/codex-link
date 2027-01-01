@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 # Compile without restore, first-run SDK setup, signing or launching the application.
 [CmdletBinding()]
-param([string] $OutputDirectory = (Join-Path $PSScriptRoot '..\05-成品交付'))
+param([string] $OutputDirectory = (Join-Path $PSScriptRoot '..\..\05-成品交付\V1.5.1'))
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $PSScriptRoot 'src'
 $work = Join-Path $PSScriptRoot 'build'
@@ -13,7 +13,7 @@ foreach ($path in $dotnet,$compiler,(Join-Path $refs 'mscorlib.dll')) {
 }
 [void][IO.Directory]::CreateDirectory($work)
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
-$target = Join-Path $OutputDirectory 'CodexLink-1.0.0.exe'
+$target = Join-Path $OutputDirectory 'CodexLink-1.5.1.exe'
 if (Test-Path -LiteralPath $target) { throw '目标版本已存在，请指定新的 -OutputDirectory。' }
 
 # Original link mark for the distributed installer. The desktop uses the local app icon.
@@ -81,10 +81,10 @@ try {
     $flags = @('/noconfig','/nostdlib+','/nologo','/target:winexe','/platform:x64','/optimize+',
                '/deterministic+','/debug-','/langversion:7.3','/utf8output','/codepage:65001','/warn:4','/warnaserror+',
                "/win32manifest:$source\app.manifest","/win32icon:$icon","/out:$target")
-    foreach ($library in 'mscorlib','System','System.Core','System.Drawing','System.Windows.Forms') {
+    foreach ($library in 'mscorlib','System','System.Core','System.Drawing','System.Windows.Forms','System.Runtime.Serialization','System.Xml') {
         $flags += "/reference:$refs\$library.dll"
     }
-    & $dotnet exec $compiler @flags "$source\Program.cs" "$source\Installer.cs" "$source\Proxy.cs"
+    & $dotnet exec $compiler @flags "$source\Diagnostics.cs" "$source\Journal.cs" "$source\Panel.cs" "$source\Program.cs" "$source\Installer.cs" "$source\Proxy.cs" "$source\DesktopGuard.cs" "$source\ConfirmDialog.cs" "$source\NetworkDialog.cs" "$source\NetworkProbe.cs" "$source\ProbeNotice.cs"
     if ($LASTEXITCODE -ne 0) { throw "编译失败 $LASTEXITCODE" }
     Get-Item -LiteralPath $target | Select-Object FullName,Length
 } finally {
@@ -93,3 +93,4 @@ try {
     $env:DOTNET_CLI_HOME = $oldHome
     $env:DOTNET_CLI_TELEMETRY_OPTOUT = $oldOpt
 }
+
