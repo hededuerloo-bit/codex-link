@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
+
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -12,42 +12,65 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("CodexLink")]
 [assembly: AssemblyDescription("Codex 专用代理启动器")]
 [assembly: AssemblyProduct("CodexLink")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyFileVersion("1.5.1.0")]
+[assembly: AssemblyInformationalVersion("1.5.1")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace CodexLink
 {
     internal static class Program
     {
-        internal const string Title = "CodexLink · 专用代理";
+        internal const string Title = "CodexLink 1.5.1 · 专用代理";
         internal const string LaunchFlag = "--launch";
         internal static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         internal static readonly string Self = Assembly.GetExecutingAssembly().Location;
 
+        internal enum Entry { Install, Launch, Panel, Diagnose }
+
+        internal static Entry SelectEntry(string[] args, bool shift)
+        {
+            if (args.Length == 0) return shift ? Entry.Panel : Entry.Install;
+            if (args.Length == 1)
+            {
+                if (args[0] == LaunchFlag) return shift ? Entry.Panel : Entry.Launch;
+                if (args[0] == "--panel") return Entry.Panel;
+                if (args[0] == "--diagnose") return Entry.Diagnose;
+            }
+            throw new InvalidOperationException("请双击安装文件或桌面上的专用代理图标。");
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
-            bool launch = args.Length == 1 && args[0] == LaunchFlag;
+            Entry entry = Entry.Install;
             try
             {
+                entry = SelectEntry(args, (Control.ModifierKeys & Keys.Shift) != 0);
                 if (!Environment.Is64BitOperatingSystem || !Path.IsPathRooted(Local))
                     throw new InvalidOperationException("请在 Windows 11 64 位系统的普通用户账户下运行。");
-                if (args.Length != 0 && !launch)
-                    throw new InvalidOperationException("请直接双击安装文件，或使用桌面上的专用代理图标。");
 
-                // Serialize shortcuts opened simultaneously in this sign-in session.
+                Application.EnableVisualStyles();
+                if (entry == Entry.Install)
+                {
+                    Installer.Install();
+                    return 0;
+                }
+                if (entry != Entry.Launch)
+                {
+                    using (var window = new Dashboard(entry == Entry.Diagnose))
+                    {
+                        window.ShowDialog();
+                        if (!window.LaunchRequested) return 0;
+                        entry = Entry.Launch;
+                    }
+                }
+                // Same launch mutex as 1.3, never held by a passive dashboard.
                 bool owner;
                 using (var gate = new Mutex(true, @"Local\CodexLink.8dd424af-f178-4cc3-ab6e-fbf084d4d2d5", out owner))
                 {
-                    if (!owner) return 0;
-                    try
-                    {
-                        var app = StoreApp.Find();
-                        if (launch) app.Launch();
-                        else Installer.Install(app);
-                    }
+                    if (!owner) { Warn("另一个启动流程仍在进行，请稍后再试。"); return 1; }
+                    try { StoreApp.Find().Launch(); }
                     finally { gate.ReleaseMutex(); }
                 }
                 return 0;
@@ -59,9 +82,11 @@ namespace CodexLink
             catch (Exception e)
             {
                 // Never expose config lines, environment values or user-specific paths.
-                string hint = launch
+                string hint = entry == Entry.Install
+                    ? "未能更新快捷方式。请检查 D 盘和桌面是否可写，再重新运行安装文件。"
+                    : entry == Entry.Launch
                     ? "无法启动。请检查代理软件是否运行，并确认商店版 ChatGPT 已安装且可以从原入口打开。"
-                    : "未能完成安装。请确认本地应用目录和桌面允许写入，再重新打开安装文件。";
+                    : "无法打开控制台。请确认运行环境可用，再重新打开安装文件。";
                 Warn(hint + "\r\n\r\n错误代码 0x" + e.HResult.ToString("X8"));
             }
             return 1;
@@ -75,7 +100,7 @@ namespace CodexLink
 
     internal sealed class StoreApp
     {
-        private const string Family = "OpenAI.Codex_2p2nqsd0c76g0";
+        internal const string Family = "OpenAI.Codex_2p2nqsd0c76g0";
         private const int More = 122;
         private const string Missing = "未找到受支持的 ChatGPT / Codex 桌面应用。\r\n请先安装或更新 Microsoft Store 版应用，再重试。";
         private readonly string alias;
@@ -88,13 +113,6 @@ namespace CodexLink
                                                              ref uint length, IntPtr buffer);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern int GetPackagePathByFullName(string name, ref uint length, StringBuilder path);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-        private static extern int GetPackageFamilyName(IntPtr process, ref uint length, StringBuilder family);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-        [DllImport("kernel32.dll")]
-        private static extern bool CloseHandle(IntPtr handle);
-
         private static IEnumerable<string> PackageRoots()
         {
             uint count = 0, chars = 0;
@@ -142,40 +160,6 @@ namespace CodexLink
             throw new InvalidOperationException(Missing);
         }
 
-        private static bool Running()
-        {
-            int session = Process.GetCurrentProcess().SessionId;
-            foreach (var name in new[] { "ChatGPT", "Codex" })
-            {
-                foreach (Process process in Process.GetProcessesByName(name))
-                using (process)
-                {
-                    try
-                    {
-                        if (process.SessionId != session) continue;
-                        IntPtr handle = OpenProcess(0x1000, false, process.Id); // QUERY_LIMITED_INFORMATION
-                        if (handle == IntPtr.Zero)
-                        {
-                            if (Marshal.GetLastWin32Error() == 5 && name == "ChatGPT") return true;
-                            continue;
-                        }
-                        try
-                        {
-                            uint len = 256;
-                            var id = new StringBuilder((int)len);
-                            if (GetPackageFamilyName(handle, ref len, id) == 0 &&
-                                Family.Equals(id.ToString(), StringComparison.OrdinalIgnoreCase))
-                                return true;
-                        }
-                        finally { CloseHandle(handle); }
-                    }
-                    catch (InvalidOperationException) { /* Process already exited. */ }
-                    catch (Win32Exception) { if (name == "ChatGPT") return true; }
-                }
-            }
-            return false;
-        }
-
         private static string Bypass(string existing)
         {
             var values = new List<string>();
@@ -188,24 +172,75 @@ namespace CodexLink
             return string.Join(",", values);
         }
 
-        internal void Launch()
+        internal static ProcessStartInfo Proxied(string file, string endpoint)
         {
-            if (Running())
-                throw new InvalidOperationException("ChatGPT / Codex 已在运行。\r\n\r\n请保存工作，从任务栏托盘完全退出应用，再双击专用代理图标。当前会话未被关闭。");
-            string endpoint = Proxy.Discover();
             var info = new ProcessStartInfo
             {
-                FileName = alias,
+                FileName = file,
                 UseShellExecute = false,
                 WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             };
             var env = info.EnvironmentVariables;
             env["HTTP_PROXY"] = env["HTTPS_PROXY"] = env["ALL_PROXY"] = endpoint;
             env["NO_PROXY"] = Bypass(env["NO_PROXY"]);
-            using (var child = Process.Start(info))
+            return info;
+        }
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        private static extern int SHGetSpecialFolderLocation(IntPtr owner, int folder, out IntPtr pidl);
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        private static extern void SHChangeNotify(int change, uint flags, IntPtr item, IntPtr other);
+
+        internal static void RefreshDesktop()
+        {
+            const int Desktop = 0, UpdatedDirectory = 0x1000;
+            const uint IdList = 0, FlushNoWait = 0x2000;
+            IntPtr pidl;
+            if (SHGetSpecialFolderLocation(IntPtr.Zero, Desktop, out pidl) != 0 || pidl == IntPtr.Zero)
+                return;
+            try { SHChangeNotify(UpdatedDirectory, IdList | FlushNoWait, pidl, IntPtr.Zero); }
+            finally { Marshal.FreeCoTaskMem(pidl); }
+        }
+
+        internal void Launch()
+        {
+            NetworkStatus result = NetworkStatus.Unavailable;
+            string endpoint = null;
+            Proxy.Route selected = null;
+            var desktop = new WindowsDesktop(Image);
+            RefreshDesktop();
+            Action validate = () =>
+            {
+                selected.Validate();
+                if (!string.Equals(Find().Image, Image, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("代理端口或桌面应用版本已变化，请重新打开专用入口。");
+            };
+            Func<bool> preflight = () =>
+            {
+                TimeSpan elapsed = TimeSpan.Zero;
+                endpoint = NetworkProbe.Choose(
+                    () => { selected = Proxy.Discover(); return selected?.Url; },
+                    proxy => result = ProbeNotice.Inspect(selected.Label, () => NetworkProbe.Check(Image, proxy), out elapsed),
+                    status => NetworkDialog.Ask(status, elapsed));
+                if (endpoint == null) return false;
+                validate();
+                return true;
+            };
+            if (!DesktopGuard.Prepare(desktop, ConfirmDialog.Ask, validate, Thread.Sleep, preflight)) return;
+            int finalRetries = 8;
+            DesktopGuard.RequireEmpty(desktop, Thread.Sleep, ref finalRetries);
+            var baseline = Snapshot.Before(Image);
+            validate();
+            int beforeCheck = finalRetries;
+            DesktopGuard.RequireEmpty(desktop, Thread.Sleep, ref finalRetries);
+            if (beforeCheck != finalRetries) validate();
+            using (var child = Process.Start(Proxied(alias, endpoint)))
             {
                 if (child == null) throw new InvalidOperationException("Windows 未能启动桌面应用。请检查应用执行别名。");
             }
+            Snapshot.Observe(Image, selected, baseline, result);
         }
     }
 }
+
+
